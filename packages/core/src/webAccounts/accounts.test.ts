@@ -222,6 +222,65 @@ test('a renewal that lands after a sign in in another tab keeps the newer creden
   assert.deepEqual(store.read(), newer);
 });
 
+// A renewal the gateway has taken and not answered yet, which the test answers when it chooses.
+function heldRenewal(answer: (call: Call) => Response) {
+  let release: (response: Response) => void = () => {};
+  const renewal = new Promise<Response>((resolve) => (release = resolve));
+  const { fetch, calls } = played(answer);
+  const held: HttpFetch = (url, init) => (url.endsWith('/oauth/token') ? (calls.push({
+    url, headers: new Headers(init.headers), body: String(init.body),
+  }), renewal) : fetch(url, init));
+  return { fetch: held, calls, release };
+}
+
+const stopped = () => new DOMException('The visitor stopped the answer.', 'AbortError');
+
+// What the question did within half a second of the visitor's Stop.
+function settled(asked: Promise<unknown>): Promise<string> {
+  return Promise.race([
+    asked.then(() => 'answered', (error: Error) => error.name),
+    new Promise<string>((resolve) => setTimeout(() => resolve('still waiting'), 500)),
+  ]);
+}
+
+test('Stop ends a question while its token\'s renewal waits for the gateway, which saves it later', async () => {
+  const { fetch, release } = heldRenewal(() => chatStream());
+  const store = new WebAccountStore(null);
+  store.save({ account: 'tensorpass', accessToken: 'tpp-1', refreshToken: 'tpr-1', expiresAt: Date.now() + 10_000 });
+  const session = tensorPassAccount({ ...PLAN, fetch }).session(store, () => assert.fail('signed out'));
+  const stop = new AbortController();
+  const asked = session.chat({ messages: [{ role: 'user', content: 'Hello' }], signal: stop.signal });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  stop.abort(stopped());
+  const outcome = await settled(asked);
+  // The gateway rotated tpr-1 when it took the renewal, so its answer is kept for the next question.
+  release(Response.json({ access_token: 'tpp-2', refresh_token: 'tpr-2', expires_in: 900 }));
+  assert.equal(outcome, 'AbortError');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(store.read()?.account === 'tensorpass' && store.read()?.refreshToken, 'tpr-2');
+});
+
+test('Stop ends a question while the renewal after a refused token waits, and lets go of the refusal', async () => {
+  let refusalCancelled = false;
+  const { fetch, calls, release } = heldRenewal(() => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode('{"error":{"message":"expired"}}')); },
+    cancel() { refusalCancelled = true; },
+  }), { status: 401, headers: { 'Content-Type': 'application/json' } }));
+  const store = new WebAccountStore(null);
+  store.save({ account: 'tensorpass', accessToken: 'tpp-1', refreshToken: 'tpr-1', expiresAt: Date.now() + 600_000 });
+  const session = tensorPassAccount({ ...PLAN, fetch }).session(store, () => assert.fail('signed out'));
+  const stop = new AbortController();
+  const asked = session.chat({ messages: [{ role: 'user', content: 'Hello' }], signal: stop.signal });
+  while (!calls.some((call) => call.url.endsWith('/oauth/token'))) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  stop.abort(stopped());
+  const outcome = await settled(asked);
+  release(Response.json({ access_token: 'tpp-2', refresh_token: 'tpr-2', expires_in: 900 }));
+  assert.equal(outcome, 'AbortError');
+  assert.equal(refusalCancelled, true, 'the 401 body is cancelled when Stop comes during its renewal');
+});
+
 test('a TensorPass account without a plan reads the plans and the billing page with its web token', async () => {
   const plans = [{ id: 'pro', name: 'Pro', levels: ['quick', 'smart'], price: { amount: 2000, currency: 'usd' } }];
   const gateway = played((call) => {
@@ -315,4 +374,53 @@ test('a developer\'s devId goes with the sign in and in a header on every call t
   assert.deepEqual(gateway.calls.map((call) => call.headers.get('x-tensorpass-dev-id')), [devId, devId]);
   const without = tensorPassAccount({ ...PLAN, fetch: gateway.fetch });
   assert.equal(new URL(without.authorizeUrl(AUTHORIZE)).searchParams.has('dev_id'), false);
+});
+
+test('a second chat whose 401 came from an earlier token reuses the renewed token', async () => {
+  let releaseSecond!: () => void;
+  const secondHeld = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  let firstRenewed!: () => void;
+  const firstDone = new Promise<void>((resolve) => {
+    firstRenewed = resolve;
+  });
+  let chatCalls = 0;
+  const renewals: string[] = [];
+  const authHeaders: string[] = [];
+  const fetch: HttpFetch = async (url, init) => {
+    const headers = new Headers(init.headers);
+    if (url.endsWith('/oauth/token')) {
+      const refresh = new URLSearchParams(String(init.body)).get('refresh_token') ?? '';
+      renewals.push(refresh);
+      const next = renewals.length + 1;
+      return Response.json({ access_token: `tpp-${next}`, refresh_token: `tpr-${next}`, expires_in: 900 });
+    }
+    chatCalls += 1;
+    const auth = headers.get('authorization') ?? '';
+    authHeaders.push(auth);
+    if (auth === 'Bearer tpp-1') {
+      if (chatCalls === 2) {
+        await secondHeld;
+      }
+      return Response.json({ error: { message: 'expired' } }, { status: 401 });
+    }
+    return chatStream();
+  };
+  const store = new WebAccountStore(null);
+  store.save({ account: 'tensorpass', accessToken: 'tpp-1', refreshToken: 'tpr-1', expiresAt: Date.now() + 600_000 });
+  const session = tensorPassAccount({ ...PLAN, fetch }).session(store, () => assert.fail('signed out'));
+  const first = session.chat({ messages: [{ role: 'user', content: 'First' }] }).then((response) => {
+    firstRenewed();
+    return response;
+  });
+  const second = session.chat({ messages: [{ role: 'user', content: 'Second' }] });
+  await firstDone;
+  releaseSecond();
+  const [firstResponse, secondResponse] = await Promise.all([first, second]);
+  assert.equal(firstResponse.message.content, 'Hi');
+  assert.equal(secondResponse.message.content, 'Hi');
+  assert.deepEqual(renewals, ['tpr-1']);
+  assert.equal(authHeaders.filter((header) => header === 'Bearer tpp-2').length, 2);
+  assert.equal(store.read()?.account === 'tensorpass' && store.read()?.refreshToken, 'tpr-2');
 });
